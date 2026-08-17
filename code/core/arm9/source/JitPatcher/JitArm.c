@@ -5,9 +5,12 @@
 #include "MemoryEmulator/RomDefs.h"
 #include "JitArm.h"
 
+extern void logAddress(u32 address);
+
 [[gnu::noreturn]]
 static void armJitNotImplemented()
 {
+    logAddress(0xBAD0A410); // arm jit: unimplemented instruction form
     asm volatile ("bkpt #0");
 }
 
@@ -172,6 +175,26 @@ bool jit_processArmInstruction(u32* ptr)
     }
 
     return true;
+}
+
+// The instruction patterns below must be kept in sync with jit_processArmInstruction.
+// Every pattern that function tests for is listed here, so that an address holding an
+// instruction the JIT does not recognize at all can be detected as a mismatch between
+// a game specific settings file and the rom that is actually loaded.
+bool jit_isPatchableArmInstruction(u32 instruction)
+{
+    return ((instruction & 0x0E000000) == 0x0A000000) || // B and BL imm
+           ((instruction & 0x0FBF0FFF) == 0x010F0000) || // MRS
+           ((instruction & 0x0FB0FFF0) == 0x0120F000) || // MSR reg
+           ((instruction & 0x0FB0F000) == 0x0320F000) || // MSR imm
+           ((instruction & 0x0FFFFFF0) == 0x012FFF10) || // BX
+           ((instruction & 0x0E108000) == 0x08108000) || // LDM pc
+           ((instruction & 0x0E300000) == 0x08300000) || // LDM with writeback
+           ((instruction & 0x0C50F000) == 0x0410F000) || // LDR pc
+           ((instruction & 0x0E00F010) == 0x0000F000) || // ALU{S} pc, Rn, Rm (imm shift)
+           ((instruction & 0x0E00F010) == 0x0000F010) || // ALU{S} pc, Rn, Rm (reg shift)
+           ((instruction & 0x0E00F000) == 0x0200F000) || // ALU{S} pc, Rn, #imm
+           ((instruction & 0x0F000000) == 0x0F000000);   // SWI
 }
 
 void jit_processArmBlock(u32* ptr)

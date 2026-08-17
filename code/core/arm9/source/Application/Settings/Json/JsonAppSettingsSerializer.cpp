@@ -34,6 +34,18 @@
 #define KEY_GAME_SETTINGS                           "gameSettings"
 #define KEY_GAME_SETTINGS_SAVE_TYPE                 "saveType"
 
+#define KEY_CONFIG_VERSION                          "configVersion"
+#define KEY_DEBUG_SETTINGS                          "debugSettings"
+#define KEY_DEBUG_SETTINGS_FILE_LOG                 "fileLog"
+#define KEY_GAME_SETTINGS_FLASH_FUNCTIONS           "flashFunctions"
+#define KEY_FLASH_FUNCTION_IDENTIFY                 "identifyFlash"
+#define KEY_FLASH_FUNCTION_READ                     "readFlash"
+#define KEY_FLASH_FUNCTION_VERIFY_SECTOR            "verifyFlashSector"
+#define KEY_FLASH_FUNCTION_VERIFY                   "verifyFlash"
+
+/// @brief The settings file version that added gameSettings.flashFunctions.
+#define CONFIG_VERSION_FLASH_FUNCTIONS              2
+
 #define ENUM_STRING_GBA_SCREEN_TOP                  "top"
 #define ENUM_STRING_GBA_SCREEN_BOTTOM               "bottom"
 
@@ -144,6 +156,11 @@ static void readBoolSetting(const JsonVariantConst& jsonValue, bool16& setting)
     setting = jsonValue | static_cast<bool>(setting);
 }
 
+static void readUnsignedSetting(const JsonVariantConst& jsonValue, u32& setting)
+{
+    setting = jsonValue | setting;
+}
+
 static void readDisplaySettings(const JsonObjectConst& json, DisplaySettings& displaySettings)
 {
     if (json.isNull())
@@ -245,19 +262,60 @@ static void readRunSettings(const JsonObjectConst& json, RunSettings& runSetting
     readBoolSetting(json[KEY_RUN_SETTINGS_SKIP_BIOS_INTRO], runSettings.skipBiosIntro);
 }
 
-static void readGameSettings(const JsonObjectConst& json, GameSettings& gameSettings)
+static void readAddressSetting(const JsonVariantConst& jsonValue, u32& setting)
+{
+    const char* addressString = jsonValue;
+    if (addressString)
+    {
+        setting = parseHexString(addressString);
+    }
+}
+
+static void readFlashFunctionAddresses(const JsonObjectConst& json, GameSettings& gameSettings)
+{
+    if (json.isNull())
+        return;
+
+    readAddressSetting(json[KEY_FLASH_FUNCTION_IDENTIFY], gameSettings.flashIdentifyAddress);
+    readAddressSetting(json[KEY_FLASH_FUNCTION_READ], gameSettings.flashReadAddress);
+    readAddressSetting(json[KEY_FLASH_FUNCTION_VERIFY_SECTOR], gameSettings.flashVerifySectorAddress);
+    readAddressSetting(json[KEY_FLASH_FUNCTION_VERIFY], gameSettings.flashVerifyAddress);
+}
+
+static void readDebugSettings(const JsonObjectConst& json, DebugSettings& debugSettings)
+{
+    if (json.isNull())
+        return;
+
+    readBoolSetting(json[KEY_DEBUG_SETTINGS_FILE_LOG], debugSettings.fileLog);
+}
+
+static void readGameSettings(const JsonObjectConst& json, GameSettings& gameSettings, u32 configVersion)
 {
     if (json.isNull())
         return;
 
     tryParseGbaSaveType(json[KEY_GAME_SETTINGS_SAVE_TYPE], gameSettings.saveType);
+
+    if (configVersion >= CONFIG_VERSION_FLASH_FUNCTIONS)
+    {
+        readFlashFunctionAddresses(json[KEY_GAME_SETTINGS_FLASH_FUNCTIONS], gameSettings);
+    }
 }
 
 static void readJson(const JsonDocument& json, AppSettings& appSettings)
 {
+    // A settings file without configVersion is the original format and keeps its meaning,
+    // so the shipped configs are unaffected. Each file carries its own version, and a rom
+    // specific file loaded on top of a game code one may raise it.
+    u32 configVersion = appSettings.configVersion;
+    readUnsignedSetting(json[KEY_CONFIG_VERSION], configVersion);
+    appSettings.configVersion = configVersion;
+
     readDisplaySettings(json[KEY_DISPLAY_SETTINGS], appSettings.displaySettings);
     readRunSettings(json[KEY_RUN_SETTINGS], appSettings.runSettings);
-    readGameSettings(json[KEY_GAME_SETTINGS], appSettings.gameSettings);
+    readGameSettings(json[KEY_GAME_SETTINGS], appSettings.gameSettings, configVersion);
+    readDebugSettings(json[KEY_DEBUG_SETTINGS], appSettings.debugSettings);
 }
 
 bool JsonAppSettingsSerializer::TryDeserialize(const TCHAR* filePath, AppSettings& appSettings)

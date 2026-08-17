@@ -21,6 +21,7 @@
 #include "Logger/NitroEmulatorOutputStream.h"
 #include "Logger/PlainLogger.h"
 #include "Logger/NullLogger.h"
+#include "Logger/FileOutputStream.h"
 #include "Save/SaveTagScanner.h"
 #include "Save/Save.h"
 #include "SdCache/SdCache.h"
@@ -51,7 +52,11 @@
 #define DEFAULT_ROM_FILE_PATH           "/rom.gba"
 #define BIOS_FILE_PATH                  "/_gba/bios.bin"
 #define SETTINGS_FILE_PATH              "/_gba/gbarunner3.json"
+#define LOG_FILE_PATH                   "/_gba/gbarunner3.log"
 #define GAME_SETTINGS_FILE_PATH_FORMAT  "/_gba/configs/%c%c%c%c%02X.json"
+#define ROM_SETTINGS_FILE_PATH_FORMAT   "/_gba/configs/%s.json"
+#define SETTINGS_FILE_PATH_MAX_LENGTH     128
+#define ROM_SETTINGS_FILE_NAME_MAX_LENGTH 64
 
 [[gnu::section(".ewram.bss")]]
 FATFS gFatFs;
@@ -75,6 +80,11 @@ u32 memu_biosOpcodes[4]
 static NitroEmulatorOutputStream sIsNitroOutput;
 [[gnu::section(".ewram.bss")]]
 static PlainLogger sPlainLogger { LogLevel::All, &sIsNitroOutput };
+[[gnu::section(".ewram.bss")]]
+static FIL sLogFile;
+static FileOutputStream sFileOutput;
+[[gnu::section(".ewram.bss")]]
+static PlainLogger sFileLogger { LogLevel::All, &sFileOutput };
 static NullLogger sNullLogger;
 ILogger* gLogger;
 static SplashScreen* sSplashScreen;
@@ -199,6 +209,11 @@ static void loadGbaRom(const char* romPath)
     f_lseek(&gFile, ROM_LINEAR_GBA_ADDRESS - 0x08000000);
     f_read(&gFile, (void*)ROM_LINEAR_DS_ADDRESS, ROM_LINEAR_SIZE, &br);
 
+    gLogger->Log(LogLevel::Info, "Rom %s, game code %c%c%c%c, version %02X\n", romPath,
+        gRomHeader.gameCode & 0xFF, (gRomHeader.gameCode >> 8) & 0xFF,
+        (gRomHeader.gameCode >> 16) & 0xFF, gRomHeader.gameCode >> 24,
+        gRomHeader.softwareVersion);
+
     HarvestMoonPatches().TryApplyPatches(gRomHeader.gameCode);
     if (BadMixerPatch().TryApplyPatch())
     {
@@ -239,9 +254,16 @@ static void handleSave(const char* savePath)
 
     u32 tagRomAddress;
     const SaveTypeInfo* saveTypeInfo = SaveTagScanner().FindSaveTag(&gFile, &sdc_cache[0][0], tagRomAddress);
-    
+
+    if (!saveTypeInfo)
+    {
+        gLogger->Log(LogLevel::Warning, "No save tag found\n");
+    }
+
     if (saveTypeInfo)
     {
+        gLogger->Log(LogLevel::Info, "Save tag %s at rom address 0x%08X, patching %s\n",
+            saveTypeInfo->tag, tagRomAddress, saveTypeInfo->patchFunc ? "yes" : "no");
         gLogger->Log(LogLevel::Debug, "%s\n", saveTypeInfo->tag);
         if (saveTypeInfo->patchFunc)
         {
@@ -263,6 +285,7 @@ static void handleSave(const char* savePath)
     }
 
     sav_initializeSave(saveTypeInfo, savePath);
+    gLogger->Log(LogLevel::Info, "Save initialized\n");
 }
 
 extern "C" void logAddress(u32 address)
@@ -284,6 +307,63 @@ static bool shouldMountDsiSd(int argc, char* argv[])
     return true;
 }
 
+static bool isGameJitPatchAddressInRom(u32 jitPatchAddress)
+{
+    return jitPatchAddress >= 0x08000000u && jitPatchAddress < 0x0A000000u;
+}
+
+/// @brief Reads the instruction a manual JIT patch address points at.
+///        Addresses inside the linearly loaded part of the rom are read from main memory,
+///        so that no sd cache block has to be claimed just to inspect them.
+/// @param jitPatchAddress The rom address to read.
+/// @return The instruction at the given rom address.
+static u32 readGameJitPatchInstruction(u32 jitPatchAddress)
+{
+    if (jitPatchAddress >= ROM_LINEAR_GBA_ADDRESS && jitPatchAddress < ROM_LINEAR_END_GBA_ADDRESS)
+    {
+        return *reinterpret_cast<const u32*>(jitPatchAddress - ROM_LINEAR_GBA_ADDRESS + ROM_LINEAR_DS_ADDRESS);
+    }
+
+    return *static_cast<const u32*>(sdc_loadRomBlockForPatching(jitPatchAddress));
+}
+
+/// @brief Checks that the manual JIT patch addresses of the loaded settings really point at
+///        instructions the JIT knows how to patch.
+///        Game specific settings are looked up by the game code from the rom header, but rom
+///        hacks keep the game code of the game they are based on while their code layout
+///        differs. Applying the patch addresses of the base game to such a rom patches
+///        unrelated instructions, and leaves the instructions that do need patching
+///        untouched while the dynamic JIT is disabled. Detecting that here makes it possible
+///        to fall back to the dynamic JIT instead of running a broken game.
+/// @return True if all patch addresses match the loaded rom, or false otherwise.
+static bool validateGameJitPatches()
+{
+    const auto& runSettings = gAppSettingsService.GetAppSettings().runSettings;
+    for (u32 i = 0; i < runSettings.jitPatchAddressCount; ++i)
+    {
+        u32 jitPatchAddress = runSettings.jitPatchAddresses[i];
+        if (!isGameJitPatchAddressInRom(jitPatchAddress))
+            continue;
+
+        if (jitPatchAddress & 3)
+        {
+            gLogger->Log(LogLevel::Error, "JIT patch address 0x%08X is not word aligned\n", jitPatchAddress);
+            return false;
+        }
+
+        u32 instruction = readGameJitPatchInstruction(jitPatchAddress);
+        if (!jit_isPatchableArmInstruction(instruction))
+        {
+            gLogger->Log(LogLevel::Error,
+                "JIT patch address 0x%08X holds 0x%08X, which the JIT does not patch\n",
+                jitPatchAddress, instruction);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static void applyGameJitPatches()
 {
     gLogger->Log(LogLevel::Debug, "Applying game JIT patches...\n");
@@ -292,7 +372,7 @@ static void applyGameJitPatches()
     for (u32 i = 0; i < runSettings.jitPatchAddressCount; ++i)
     {
         u32 jitPatchAddress = runSettings.jitPatchAddresses[i];
-        if (jitPatchAddress >= 0x08000000u && jitPatchAddress < 0x0A000000u)
+        if (isGameJitPatchAddressInRom(jitPatchAddress))
         {
             gLogger->Log(LogLevel::Debug, "0x%08X\n", jitPatchAddress);
             if (jitPatchAddress >= ROM_LINEAR_GBA_ADDRESS && jitPatchAddress < ROM_LINEAR_END_GBA_ADDRESS)
@@ -312,7 +392,8 @@ static void setupJit()
     const auto& runSettings = gAppSettingsService.GetAppSettings().runSettings;
     if (runSettings.enableJit)
     {
-        if (runSettings.jitPatchAddresses && runSettings.jitPatchAddressCount > 0)
+        bool hasManualJitPatches = runSettings.jitPatchAddresses && runSettings.jitPatchAddressCount > 0;
+        if (hasManualJitPatches && validateGameJitPatches())
         {
             // manual jit patches
             applyGameJitPatches();
@@ -320,6 +401,12 @@ static void setupJit()
         }
         else
         {
+            if (hasManualJitPatches)
+            {
+                gLogger->Log(LogLevel::Warning,
+                    "Manual JIT patches do not match this rom, falling back to the dynamic JIT\n");
+            }
+
             // jit enabled
             applyBiosJitPatches();
         }
@@ -371,10 +458,64 @@ static void setupArm9Clock()
     }
 }
 
-static void loadGameSpecificSettings()
+/// @brief Builds the path of the rom specific settings file belonging to the given rom path.
+///        The file is named after the rom file without its directory and extension, so
+///        /roms/pokemonHnS.gba maps to /_gba/configs/pokemonHnS.json.
+/// @param romPath The path of the loaded rom.
+/// @param path The buffer to write the settings file path to.
+/// @param pathLength The size of the path buffer in bytes.
+/// @return True if a path was built, or false otherwise.
+static bool tryBuildRomSettingsFilePath(const char* romPath, char* path, u32 pathLength)
 {
-    auto path = std::make_unique<char[]>(128);
-    mini_snprintf(path.get(), 128, GAME_SETTINGS_FILE_PATH_FORMAT,
+    const char* romName = romPath;
+    for (const char* c = romPath; *c != '\0'; c++)
+    {
+        if (*c == '/' || *c == '\\')
+            romName = c + 1;
+    }
+
+    // Strip the extension at the last dot rather than the first: rom names such as
+    // "HnS v1.2.1.gba" contain dots in the version number.
+    u32 nameLength = 0;
+    u32 extensionOffset = 0;
+    while (romName[nameLength] != '\0')
+    {
+        if (romName[nameLength] == '.')
+            extensionOffset = nameLength;
+        nameLength++;
+    }
+
+    if (extensionOffset != 0)
+        nameLength = extensionOffset;
+
+    if (nameLength == 0 || nameLength >= ROM_SETTINGS_FILE_NAME_MAX_LENGTH)
+        return false;
+
+    char romNameBuffer[ROM_SETTINGS_FILE_NAME_MAX_LENGTH];
+    memcpy(romNameBuffer, romName, nameLength);
+    romNameBuffer[nameLength] = '\0';
+
+    mini_snprintf(path, pathLength, ROM_SETTINGS_FILE_PATH_FORMAT, romNameBuffer);
+    return true;
+}
+
+static void loadGameSpecificSettings(const char* romPath)
+{
+    auto path = std::make_unique<char[]>(SETTINGS_FILE_PATH_MAX_LENGTH);
+
+    // A settings file named after the rom takes precedence over the game code one, and is
+    // used on its own. Rom hacks keep the game code of the game they are based on, so
+    // falling back to the game code file as well would let a hack silently inherit values
+    // that were measured on a different rom, which is exactly how a hack ends up running
+    // with the base game's patch addresses.
+    if (tryBuildRomSettingsFilePath(romPath, path.get(), SETTINGS_FILE_PATH_MAX_LENGTH) &&
+        gAppSettingsService.TryLoadAppSettings(path.get()))
+    {
+        gLogger->Log(LogLevel::Debug, "Loaded rom specific settings from %s\n", path.get());
+        return;
+    }
+
+    mini_snprintf(path.get(), SETTINGS_FILE_PATH_MAX_LENGTH, GAME_SETTINGS_FILE_PATH_FORMAT,
         gRomHeader.gameCode & 0xFF, (gRomHeader.gameCode >> 8) & 0xFF,
         (gRomHeader.gameCode >> 16) & 0xFF, gRomHeader.gameCode >> 24,
         gRomHeader.softwareVersion);
@@ -478,10 +619,21 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
         while (1);
     }
 
+    // The file log is opened after the global settings are read, because the setting that
+    // enables it lives in them.
+
     // if (Environment::SupportsAgbSemihosting())
         // mountAgbSemihosting();
 
     gAppSettingsService.TryLoadAppSettings(SETTINGS_FILE_PATH);
+
+    if (gAppSettingsService.GetAppSettings().debugSettings.fileLog &&
+        gLogger == &sNullLogger &&
+        sFileOutput.TryOpen(&sLogFile, LOG_FILE_PATH))
+    {
+        gLogger = &sFileLogger;
+        gLogger->Log(LogLevel::Info, "GBARunner3 file log\n");
+    }
 
     patch_resetSwiPatches();
     loadGbaBios();
@@ -489,6 +641,7 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
     applyBiosVmPatches();
     const char* romPath = argc > 1 ? argv[1] : DEFAULT_ROM_FILE_PATH;
     loadGbaRom(romPath);
+    loadGameSpecificSettings(romPath);
     char* romExtension = strrchr(romPath, '.');
     if (romExtension)
     {
@@ -497,7 +650,6 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
         romExtension[3] = 'v';
         romExtension[4] = '\0';
     }
-    loadGameSpecificSettings();
     handleSave(romPath);
     SelfModifyingPatches().ApplyPatches(gAppSettingsService.GetAppSettings().runSettings);
 
@@ -522,7 +674,9 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
     memset(emu_ioRegisters, 0, sizeof(emu_ioRegisters));
     memu_initializeArmDispatchTable();
     vm_initializeUndefinedArmTable();
+    gLogger->Log(LogLevel::Info, "Setting up jit\n");
     setupJit();
+    gLogger->Log(LogLevel::Info, "Jit setup done\n");
     dma_init();
     gbas_init();
     dc_flushRange((void*)ROM_LINEAR_DS_ADDRESS, ROM_LINEAR_SIZE);
@@ -534,6 +688,8 @@ extern "C" void gbaRunnerMain(int argc, char* argv[])
     setupEWramDataCache();
     setupArm9Clock();
 
+    gLogger->Log(LogLevel::Info, "Initialization complete, starting the game\n");
+    sFileOutput.Flush();
     hic_initialize();
     vm_nestedIrqLevel = 0;  // restore nested irq level
     rtos_setIrqMask(RTOS_IRQ_VBLANK);

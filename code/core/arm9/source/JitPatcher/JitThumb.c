@@ -7,8 +7,11 @@
 // #define TRACE_THUMB_UNDEFINED
 
 [[gnu::noreturn]]
+extern void logAddress(u32 address);
+
 static inline void thumbJitNotImplemented()
 {
+    logAddress(0xBAD07406); // thumb jit: unimplemented instruction form
     asm volatile ("bkpt #0");
 }
 

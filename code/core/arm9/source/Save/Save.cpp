@@ -75,6 +75,73 @@ bool sav_tryPatchFunction(const u32* signature, u32 saveSwiNumber, void* patchFu
     return true;
 }
 
+static u32* searchHiCodeWords(const u32* signature, u32 signatureWords, u32 romStart, u32 romEnd)
+{
+    // todo: this doesn't work if the function lies on a cache block boundary
+    for (u32 i = romStart; i < romEnd; i += SDC_BLOCK_SIZE)
+    {
+        const void* block = sdc_getRomBlock(i);
+        u32* function = (u32*)mem_searchWords((const u32*)block, SDC_BLOCK_SIZE,
+                                              signature, signatureWords);
+        if (function)
+        {
+            return (u32*)sdc_loadRomBlockForPatching(i + (u32)function - (u32)block);
+        }
+    }
+
+    return nullptr;
+}
+
+bool sav_tryPatchFunctionWords(const u32* signature, u32 signatureWords,
+                               u32 saveSwiNumber, void* patchFunction, bool searchHiCode)
+{
+    u32* function = (u32*)mem_searchWords((const u32*)ROM_LINEAR_DS_ADDRESS, ROM_LINEAR_SIZE,
+                                          signature, signatureWords);
+#ifdef GBAR3_HICODE_CACHE_MAPPING
+    if (searchHiCode && !function && ROM_LINEAR_GBA_ADDRESS > 0x08000000)
+    {
+        function = searchHiCodeWords(signature, signatureWords, 0x08000000, ROM_LINEAR_GBA_ADDRESS);
+    }
+    if (searchHiCode && !function)
+    {
+        u32 romSize = f_size(&gFile);
+        function = searchHiCodeWords(signature, signatureWords,
+                                     ROM_LINEAR_END_GBA_ADDRESS, 0x08000000 + romSize);
+    }
+#endif
+    if (!function)
+    {
+        return false;
+    }
+
+    sav_swiTable[saveSwiNumber] = patchFunction;
+    *(u16*)function = SAVE_THUMB_SWI(saveSwiNumber);
+    return true;
+}
+
+bool sav_patchFunctionAt(u32 gbaAddress, u32 saveSwiNumber, void* patchFunction)
+{
+    if (gbaAddress < 0x08000000u || gbaAddress >= 0x0A000000u || (gbaAddress & 1))
+    {
+        return false;
+    }
+
+    u16* function;
+    if (gbaAddress >= ROM_LINEAR_GBA_ADDRESS && gbaAddress < ROM_LINEAR_END_GBA_ADDRESS)
+    {
+        function = (u16*)(gbaAddress - ROM_LINEAR_GBA_ADDRESS + ROM_LINEAR_DS_ADDRESS);
+    }
+    else
+    {
+        // hicode, so the block has to be pinned in the sd cache for the patch to survive
+        function = (u16*)sdc_loadRomBlockForPatching(gbaAddress);
+    }
+
+    sav_swiTable[saveSwiNumber] = patchFunction;
+    *function = SAVE_THUMB_SWI(saveSwiNumber);
+    return true;
+}
+
 static void loadSaveClusterMap(void)
 {
     sClusterTable[0] = sizeof(sClusterTable) / sizeof(DWORD);
